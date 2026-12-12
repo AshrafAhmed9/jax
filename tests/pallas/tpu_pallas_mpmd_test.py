@@ -2306,7 +2306,11 @@ class MpmdCrossCoreLoweringValidationTest(_MpmdLoweringTestCase):
   def test_sc_direct_access_to_foreign_memory_rejected(
       self, is_store, expected
   ):
-    @pl.kernel(mesh=self.scv_mesh, out_type=())
+    @pl.kernel(
+        mesh=self.scv_mesh,
+        out_type=(),
+        compiler_params=pltpu.CompilerParams(has_side_effects=True),
+    )
     def kernel(foreign_ref):
       if is_store:
         foreign_ref[...] = jnp.zeros((8, 128), jnp.float32)
@@ -2331,7 +2335,11 @@ class MpmdCrossCoreLoweringValidationTest(_MpmdLoweringTestCase):
   def test_invalid_empty_ref_rejected(
       self, kernel_core_type, foreign, expected
   ):
-    @pl.kernel(mesh=from_core_type(kernel_core_type), out_type=())
+    @pl.kernel(
+        mesh=from_core_type(kernel_core_type),
+        out_type=(),
+        compiler_params=pltpu.CompilerParams(has_side_effects=True),
+    )
     def kernel():
       if foreign is None:
         sem_spec = jax.ShapeDtypeStruct((), pltpu.SemaphoreType.REGULAR.dtype)
@@ -2347,7 +2355,11 @@ class MpmdCrossCoreLoweringValidationTest(_MpmdLoweringTestCase):
       (True, "Cannot wait on semaphore in"),
   )
   def test_foreign_semaphore_read_or_wait_rejected(self, is_wait, expected):
-    @pl.kernel(mesh=self.tc_mesh, out_type=())
+    @pl.kernel(
+        mesh=self.tc_mesh,
+        out_type=(),
+        compiler_params=pltpu.CompilerParams(has_side_effects=True),
+    )
     def kernel(sem_ref):
       if is_wait:
         pl.semaphore_wait(sem_ref, 1)
@@ -2389,7 +2401,11 @@ class MpmdCrossCoreLoweringValidationTest(_MpmdLoweringTestCase):
     idx_mesh = from_core_type(idx_core)
     sem_mesh = from_core_type(sem_core)
 
-    @pl.kernel(mesh=self.scv_mesh, out_type=())
+    @pl.kernel(
+        mesh=self.scv_mesh,
+        out_type=(),
+        compiler_params=pltpu.CompilerParams(has_side_effects=True),
+    )
     def kernel(x_ref, idx_ref, sem_ref):
       dst_ref = jax.empty_ref(idx_spec, pltpu.VMEM)
       copy = pltpu.make_async_copy(x_ref.at[idx_ref], dst_ref, sem_ref)
@@ -2409,7 +2425,11 @@ class MpmdCrossCoreLoweringValidationTest(_MpmdLoweringTestCase):
       self._lower_tpu(run, x_spec)
 
   def test_tc_cross_core_wait_recv_omits_source_semaphore(self):
-    @pl.kernel(mesh=self.tc_mesh, out_type=())
+    @pl.kernel(
+        mesh=self.tc_mesh,
+        out_type=(),
+        compiler_params=pltpu.CompilerParams(has_side_effects=True),
+    )
     def kernel(src_ref, dst_ref, sc_send_sem, tc_recv_sem):
       pltpu.make_async_remote_copy(
           src_ref,
@@ -2430,7 +2450,11 @@ class MpmdCrossCoreLoweringValidationTest(_MpmdLoweringTestCase):
     self._lower_tpu(run, self._X_SPEC)
 
   def test_tc_cross_core_wait_read_requires_source_semaphore(self):
-    @pl.kernel(mesh=self.tc_mesh, out_type=())
+    @pl.kernel(
+        mesh=self.tc_mesh,
+        out_type=(),
+        compiler_params=pltpu.CompilerParams(has_side_effects=True),
+    )
     def kernel(src_ref, dst_ref, sc_recv_sem):
       pltpu.make_async_copy(src_ref, dst_ref, sem=sc_recv_sem).wait_read()
 
@@ -2455,7 +2479,11 @@ class MpmdCrossCoreLoweringValidationTest(_MpmdLoweringTestCase):
   def test_scv_to_tc_vmem_copy_push_stream_warning(
       self, device_kind, expect_warning
   ):
-    @pl.kernel(mesh=self.scv_mesh, out_type=())
+    @pl.kernel(
+        mesh=self.scv_mesh,
+        out_type=(),
+        compiler_params=pltpu.CompilerParams(has_side_effects=True),
+    )
     def kernel(tc_vmem_ref):
       sem_ref = jax.empty_ref(
           pltpu.SemaphoreType.DMA(()).get_array_aval(), pltpu.SEMAPHORE

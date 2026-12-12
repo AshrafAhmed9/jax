@@ -57,6 +57,7 @@ from jax.experimental.layout import with_layout_constraint
 from jax.experimental.mosaic.dialects import tpu
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas.ops.tpu import example_kernel
+import jax.ad_checkpoint
 import jax.numpy as jnp
 import numpy as np
 
@@ -6315,6 +6316,138 @@ class MiscellaneousTest(ptu.PallasTPUTest):
       np.testing.assert_array_equal(
           out, np.full((8, 128), expected), err_msg=f'{index=}'
       )
+
+  @parameterized.named_parameters(
+      ('unused_output', 'unused_output', 0),
+      ('used_output', 'used_output', 1),
+      ('side_effect_false', ('side_effect', False), 0),
+      ('side_effect_true', ('side_effect', True), 1),
+      ('side_effect_pure', ('side_effect', pltpu.SideEffectType.PURE), 0),
+      (
+          'side_effect_dataflow',
+          ('side_effect', pltpu.SideEffectType.DATAFLOW_SIDE_EFFECTING),
+          0,
+      ),
+      (
+          'side_effect_effecting',
+          ('side_effect', pltpu.SideEffectType.SIDE_EFFECTING),
+          1,
+      ),
+      ('interpret_params', 'interpret_params', 1),
+      ('closed_over_ref_dead', ('closed_over_ref', False), 0),
+      ('closed_over_ref_live', ('closed_over_ref', True), 1),
+      ('explicit_ref_dead', ('explicit_ref', False), 0),
+      ('explicit_ref_live', ('explicit_ref', True), 1),
+      ('read_only_live_ref', 'read_only_live_ref', 0),
+      ('remat_saved_residual', 'remat', 1),
+  )
+  def test_mpmd_map_dce(self, case, expected_count):
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+    x = jnp.ones((8, 128), jnp.float32)
+
+    def add_one(v, *, compiler_params=None, interpret=self.INTERPRET):
+      def kernel(x_ref, o_ref):
+        o_ref[...] = x_ref[...] + 1.0
+
+      return pl.kernel(
+          kernel,
+          out_type=jax.ShapeDtypeStruct(v.shape, v.dtype),
+          mesh=mesh,
+          interpret=interpret,
+          compiler_params=compiler_params,
+      )(v)
+
+    if case == 'unused_output':
+      f = lambda v: (add_one(v), v)[1]
+    elif case == 'used_output':
+      f = add_one
+    elif isinstance(case, tuple) and case[0] == 'side_effect':
+      params = pltpu.CompilerParams(has_side_effects=case[1])
+      f = lambda v: (add_one(v, compiler_params=params), v)[1]
+    elif case == 'interpret_params':
+      f = lambda v: (add_one(v, interpret=pltpu.InterpretParams()), v)[1]
+    elif isinstance(case, tuple) and case[0] == 'closed_over_ref':
+      read_ref = case[1]
+
+      def f(v):
+        r = jax.new_ref(jnp.zeros_like(v))
+
+        def kernel(x_ref, o_ref):
+          r[...] = x_ref[...] * 2.0
+          o_ref[...] = x_ref[...]
+
+        pl.kernel(
+            kernel,
+            out_type=jax.ShapeDtypeStruct(v.shape, v.dtype),
+            mesh=mesh,
+            interpret=self.INTERPRET,
+        )(v)
+        return r[...] if read_ref else v
+    elif isinstance(case, tuple) and case[0] == 'explicit_ref':
+      read_ref = case[1]
+
+      def f(v):
+        r = jax.new_ref(v)
+
+        def kernel(r_ref):
+          r_ref[...] = r_ref[...] * 2.0
+
+        pl.kernel(
+            kernel, out_type=(), mesh=mesh, interpret=self.INTERPRET
+        )(r)
+        return r[...] if read_ref else v
+    elif case == 'read_only_live_ref':
+      def f(v):
+        r = jax.new_ref(v)
+
+        def kernel(r_ref, o_ref):
+          o_ref[...] = r_ref[...] + 1.0
+
+        pl.kernel(
+            kernel,
+            out_type=jax.ShapeDtypeStruct(v.shape, v.dtype),
+            mesh=mesh,
+            interpret=self.INTERPRET,
+        )(r)
+        return r[...]
+    else:
+      assert case == 'remat'
+
+      @jax.custom_vjp
+      def op(v):
+        return add_one(v)
+
+      def op_fwd(v):
+        y = add_one(v)
+        res = jax.ad_checkpoint.checkpoint_name(y[:1], 'saved_res')
+        return y, (v, res)
+
+      def op_bwd(res, g):
+        v, saved = res
+        return (g * (v + saved),)
+
+      op.defvjp(op_fwd, op_bwd)
+      policy = jax.checkpoint_policies.save_only_these_names('saved_res')
+      loss = lambda v: jnp.sum(jax.remat(op, policy=policy)(v))
+      jaxpr = jax.jit(jax.grad(loss)).trace(x).lojax.jaxpr
+      all_jaxprs = itertools.chain([jaxpr], jax_core.subjaxprs(jaxpr))
+      mpmd_count = sum(
+          e.primitive.name == 'mpmd_map' for j in all_jaxprs for e in j.eqns
+      )
+      self.assertEqual(mpmd_count, expected_count)
+      return
+
+    jaxpr = jax.make_jaxpr(f)(x).jaxpr
+    if isinstance(case, tuple) and case[0] == 'closed_over_ref':
+      eqn, = [e for e in jaxpr.eqns if e.primitive.name == 'mpmd_map']
+      self.assertTrue(
+          any(isinstance(v.aval, jax.ref.AbstractRef) for v in eqn.invars)
+      )
+    dced, _ = pe.dce_jaxpr(jaxpr, [True] * len(jaxpr.outvars))
+    self.assertEqual(
+        sum(e.primitive.name == 'mpmd_map' for e in dced.eqns),
+        expected_count,
+    )
 
 
 class MiscellaneousInterpretTest(MiscellaneousTest):
